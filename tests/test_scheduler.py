@@ -2386,6 +2386,15 @@ class TestSchedulerStatistics:
             reclaim()
         clear.assert_called_once_with(scheduler._stream)
 
+    def test_a_failed_offload_release_still_marks_slots_for_restore(
+        self, mock_model, mock_tokenizer
+    ):
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        scheduler.moe_offload_release = MagicMock(side_effect=RuntimeError)
+        with pytest.raises(RuntimeError):
+            scheduler.release_moe_offload_slots("prefilling", 1000)
+        assert scheduler._moe_offload_slots_released is True
+
 
 class TestSchedulerReset:
     """Tests for Scheduler reset methods."""
@@ -3845,10 +3854,11 @@ class TestSchedulerBoundarySnapshots:
         assert provider.tail_terminal_token_count == (7 if not persists else None)
         assert 4 in provider
 
+    @pytest.mark.parametrize("shared_end", ["system_prefix_end", "junction_end"])
     def test_boundary_override_keeps_system_prefix_tail_for_its_own_store(
-        self, mock_model, mock_tokenizer
+        self, mock_model, mock_tokenizer, shared_end
     ):
-        """Only the side store picks the system-prefix tail as its terminal."""
+        """Only the side store picks a shared tail as its terminal."""
         config = SchedulerConfig(paged_cache_block_size=4)
         scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer, config=config)
         request = Request(
@@ -3857,7 +3867,7 @@ class TestSchedulerBoundarySnapshots:
             sampling_params=SamplingParams(),
         )
         request.generation_prompt_start = 7
-        request.system_prefix_end = 6
+        setattr(request, shared_end, 6)
         scheduler.requests[request.request_id] = request
         raw = {4: object(), 6: object(), 7: object()}
         extracted = {tc: [{"state": (tc,)}] for tc in raw}
@@ -4509,6 +4519,46 @@ class TestSchedulerRotatingBlockAlignment:
             assert scheduler._deferred_clear_at == (
                 scheduler._step_counter + Scheduler._DEFERRED_CLEAR_DELAY
             )
+
+    @pytest.mark.parametrize(
+        "usage_gb,store_running,expected",
+        [(41, False, "clear,submit"), (39, False, "submit"), (41, True, "submit")],
+    )
+    def test_cleanup_finished_clears_pool_before_store_under_pressure(
+        self, mock_model, mock_tokenizer, usage_gb, store_running, expected
+    ):
+        """Under pressure, clear the pool before the store takes the lock (#5454)."""
+        gib = 1024**3
+        config = SchedulerConfig(paged_cache_block_size=4)
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer, config=config)
+        scheduler.block_aware_cache = MagicMock()
+        scheduler.paged_cache_manager = None
+        scheduler._prefill_memory_guard = True
+        scheduler._memory_limit_bytes = 40 * gib
+        scheduler._current_usage_bytes = MagicMock(return_value=usage_gb * gib)
+        order = []
+        executor = scheduler._store_cache_executor = MagicMock()
+        executor.submit.side_effect = lambda *args: order.append("submit")
+        request = Request(request_id="r", prompt="hi", sampling_params=SamplingParams())
+        request.prompt_token_ids = [1, 2, 3, 4]
+        request._extracted_cache = [{"state": "cache"}]
+        scheduler.running["r"] = scheduler.requests["r"] = request
+        # Held like a running store; the timer makes a blocking acquire fail, not hang.
+        lock = threading.Lock()
+        if store_running:
+            lock.acquire()
+            threading.Timer(5, lock.release).start()
+        with (
+            patch.object(scheduler_module, "_mx_buffer_access_lock", lock),
+            patch.object(mx, "get_cache_memory", return_value=8 * gib),
+            patch(
+                "omlx.scheduler._sync_and_clear_cache",
+                side_effect=lambda *args: order.append("clear"),
+            ),
+        ):
+            scheduler._cleanup_finished({"r"})
+
+        assert ",".join(order) == expected
 
     def test_cleanup_finished_skips_clear_cache_when_no_finished(
         self, mock_model, mock_tokenizer
@@ -7075,6 +7125,62 @@ class TestBatchGeneratorAllTokens:
         assert scheduled == [request]
 
 
+class TestRequestSeedStream:
+    @pytest.mark.parametrize("chunked", [False, True])
+    @pytest.mark.parametrize("seeded_row", ["running", "requeued", "finished"])
+    def test_unseeded_insert_after_seeded_request(
+        self, mock_model, mock_tokenizer, chunked, seeded_row
+    ):
+        helper = TestBatchGeneratorAllTokens()
+
+        def insert_then_draw(scheduler, request):
+            cache = [MagicMock()]
+            helper._queue_request(
+                scheduler,
+                request,
+                prompt_tokens=[11, 12],
+                remaining_tokens=[12],
+                cached_tokens=1,
+                prompt_cache=cache,
+            )
+            if chunked:
+                scheduler.waiting.clear()
+                state = SimpleNamespace(
+                    cache=cache,
+                    last_token=[12],
+                    sampler=MagicMock(),
+                    sm=MagicMock(),
+                    per_row_lps=[],
+                )
+                scheduler._insert_prefilled_request(request, state, [])
+            else:
+                scheduler._schedule_waiting()
+            return mx.random.categorical(mx.zeros((8, 100_000))).tolist()
+
+        def seeded_then_unseeded():
+            scheduler = helper._make_scheduler(mock_model, mock_tokenizer)
+            seeded, unseeded = (
+                Request(f"r{seed}", [11, 12], SamplingParams(max_tokens=4, seed=seed))
+                for seed in (1234, None)
+            )
+            first = insert_then_draw(scheduler, seeded)
+            if seeded_row == "requeued":
+                scheduler.running.clear()
+                seeded.status = RequestStatus.WAITING
+                seeded.requeued_output_tokens = 1
+            elif seeded_row == "finished":
+                scheduler.running.clear()
+                seeded.set_finished(RequestStatus.FINISHED_STOPPED)
+            return first, insert_then_draw(scheduler, unseeded)
+
+        seeded_draws, unseeded_draws = zip(
+            *(seeded_then_unseeded() for _ in range(2)), strict=True
+        )
+
+        assert seeded_draws[0] == seeded_draws[1]
+        assert (unseeded_draws[0] == unseeded_draws[1]) is (seeded_row != "finished")
+
+
 class TestDetectNeedsThinkPrefix:
     """Tests for _detect_needs_think_prefix() method.
 
@@ -8301,6 +8407,36 @@ class TestStopStringOutputBuffer:
             assert not outputs[-1].tool_calls
             assert outputs[-1].output_text == "".join(pieces)
 
+    def test_inkling_malformed_call_reports_tool_call_finish(
+        self, mock_model, monkeypatch
+    ):
+        scheduler = self._setup(mock_model)
+        request = scheduler.running["stop-output"]
+        request.sampling_params.stop = []
+        request.tools = [{"type": "function", "function": {"name": "get"}}]
+        tokenizer = scheduler.tokenizer
+        tokenizer.pieces = {
+            **tokenizer.pieces,
+            100: "<|message_model|><|content_thinking|>Check the value.<|end_message|>",
+            101: "<|message_model|>get<|content_invoke_tool_json|>",
+            102: '{"name":"get","args":{"key":"value",}}<|end_message|>',
+        }
+        scheduler._build_state_machine(request)
+        monkeypatch.setattr(
+            output_parser_module,
+            "create_streaming_detokenizer",
+            lambda tokenizer, model_path: _StopSequenceDetokenizer(tokenizer),
+        )
+        session = output_parser_module.InklingOutputParserSession(tokenizer)
+        scheduler._get_output_parser_session = lambda request_id: session
+        responses = [self._response(token) for token in (100, 101, 102)]
+        responses.append(self._response(tokenizer.eos_token_id, "stop"))
+
+        outputs, _ = scheduler._process_batch_responses(responses)
+
+        assert outputs[-1].finish_reason == "tool_calls"
+        assert outputs[-1].tool_calls is None
+
     def test_partial_stop_prefix_is_flushed_on_eos(self, mock_model):
         scheduler = self._setup(mock_model)
         responses = [
@@ -9038,6 +9174,14 @@ class TestHybridDecodeKvEvalDefault:
 
     def test_arrays_cache_model_defaults_to_256(self, mock_tokenizer):
         stub = type("ArraysCache", (), {})()
+        model = self._model_with_cache([stub])
+        scheduler = Scheduler(
+            model=model, tokenizer=mock_tokenizer, config=SchedulerConfig()
+        )
+        assert scheduler._decode_eval_kv_cache_interval == 256
+
+    def test_pooling_cache_model_defaults_to_256(self, mock_tokenizer):
+        stub = type("PoolingCache", (), {})()
         model = self._model_with_cache([stub])
         scheduler = Scheduler(
             model=model, tokenizer=mock_tokenizer, config=SchedulerConfig()

@@ -94,13 +94,21 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         XCTAssertEqual(settings["turboquant_kv_enabled"]?.value as? Bool, true)
     }
 
-    func testLightningMtpAdaptiveMaxDepthInWorkingProfile() {
+    func testLightningMtpAdaptiveMaxDepthInWorkingProfile() throws {
         let vm = ModelSettingsScreenVM()
         vm.mtpEnabled = true
-        XCTAssertEqual(vm.currentSettingsDict()[ProfileSettingsKey.mtpAdaptiveMaxDepth]?.value as? Int, 3)
-        XCTAssertEqual(ModelSettingsScreenVM.mtpDepthOptions.map(\.0), ["3", "4", "5", "6"])
+        XCTAssertNil(vm.currentSettingsDict()[ProfileSettingsKey.mtpAdaptiveMaxDepth])
+        XCTAssertEqual(ModelSettingsScreenVM.mtpDepthOptions.map(\.0), ["", "3", "4", "5", "6", "7", "8"])
 
-        for depth in 3...6 {
+        // The model default must send JSON null, not omit the key.
+        var patch = ModelSettingsPatch()
+        patch.mtpAdaptiveMaxDepth = .some(Int(vm.mtpAdaptiveMaxDepth))
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        let object = try JSONSerialization.jsonObject(with: encoder.encode(patch)) as? [String: Any]
+        XCTAssertTrue(object?["mtp_adaptive_max_depth"] is NSNull)
+
+        for depth in 3...8 {
             vm.mtpAdaptiveMaxDepth = String(depth)
             let settings = vm.currentSettingsDict()
             XCTAssertEqual(settings[ProfileSettingsKey.mtpAdaptiveMaxDepth]?.value as? Int, depth)
@@ -838,6 +846,37 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         XCTAssertTrue(object?["reasoning_parser"] is NSNull)
         XCTAssertTrue(object?["mtp_fixed_depth"] is NSNull)
         XCTAssertEqual(object?["qwen35_ane_prefill_enabled"] as? Bool, false)
+    }
+
+    func testLoRAAdapterPickerAndWorkingBody() throws {
+        let vm = ModelSettingsScreenVM()
+        vm.model = makeModel(id: "m", configModelType: "qwen3_5")
+        vm.loraAdapters = [
+            LoRAAdapterDTO(id: "fits", path: "/models/fits", baseModel: "Qwen/Base", rank: 32,
+                           targets: ["q_proj"], sizeFormatted: "638 MB", problem: nil),
+            LoRAAdapterDTO(id: "misfit", path: "/models/misfit", baseModel: nil, rank: 8,
+                           targets: ["q_proj"], sizeFormatted: nil, problem: "too many layers"),
+        ]
+        XCTAssertTrue(vm.workingSettingsBody()[ProfileSettingsKey.loraAdapter]?.value is NSNull)
+
+        // A saved adapter stays selectable even when it no longer fits.
+        vm.loraAdapter = "/models/misfit"
+        XCTAssertEqual(vm.loraAdapterOptions().map(\.0), ["", "/models/fits", "/models/misfit"])
+        vm.loraAdapter = "/elsewhere/adapter"
+        XCTAssertEqual(vm.loraAdapterOptions().map(\.0), ["", "/elsewhere/adapter", "/models/fits"])
+        XCTAssertEqual(
+            vm.workingSettingsBody()[ProfileSettingsKey.loraAdapter]?.value as? String,
+            "/elsewhere/adapter"
+        )
+    }
+
+    func testLoopCDIsSentOnlyForLoopedModels() {
+        let vm = ModelSettingsScreenVM()
+        vm.model = makeModel(id: "m", configModelType: "inkling2")
+        XCTAssertNil(vm.workingSettingsBody()[ProfileSettingsKey.loopcdEnabled])
+        vm.model = makeModel(id: "m", configModelType: "inkling2_loop")
+        vm.loopcdEnabled = true
+        XCTAssertEqual(vm.workingSettingsBody()[ProfileSettingsKey.loopcdEnabled]?.value as? Bool, true)
     }
 
     func testGPUPowerLimitSendsZeroWhenOff() throws {

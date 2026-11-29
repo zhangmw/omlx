@@ -2125,6 +2125,41 @@ class BlockAwarePrefixCache(CacheManager):
             except Exception:
                 continue
 
+        # Step 3: CacheList fallback — check sub-states for seq_len
+        # This handles all-CacheList models (e.g., deepseek_v32) and Hy4 Flash,
+        # whose CacheList layers hold the whole sequence next to a window.
+        window_seq_len = 0
+        for layer_state in cache_data:
+            if (
+                layer_state.get("cache_type") != "CacheList"
+                and layer_state.get("class_name") != "CacheList"
+            ):
+                continue
+            names = layer_state.get("sub_class_names") or []
+            meta = layer_state.get("meta_state")
+            if (
+                not names
+                and isinstance(meta, (list, tuple))
+                and meta
+                and isinstance(meta[0], (list, tuple))
+            ):
+                names = meta[0]
+            for idx, sub_state in enumerate(layer_state.get("state", [])):
+                if not isinstance(sub_state, (list, tuple)) or len(sub_state) < 2:
+                    continue
+                sub_keys = sub_state[0]
+                if not hasattr(sub_keys, "shape") or len(sub_keys.shape) != 4:
+                    continue
+                seq_len = sub_keys.shape[2]
+                if idx < len(names) and CacheTypeRegistry.is_rotating_family(
+                    str(names[idx])
+                ):
+                    window_seq_len = window_seq_len or seq_len
+                    continue
+                logger.debug(f"Using CacheList sub-cache seq_len={seq_len}")
+                return max(seq_len, max_seq_len)
+        max_seq_len = max(max_seq_len, window_seq_len)
+
         if max_seq_len > 0:
             # Normal result for all-non-sliceable-KVCache models
             # (e.g. DeepSeek V4 with RotatingKVCache + PoolingCache).
@@ -2137,22 +2172,6 @@ class BlockAwarePrefixCache(CacheManager):
                 f"(window={max_seq_len})"
             )
             return max_seq_len
-
-        # Step 3: CacheList fallback — check sub-states for seq_len
-        # This handles all-CacheList models (e.g., deepseek_v32)
-        for layer_state in cache_data:
-            if (
-                layer_state.get("cache_type") == "CacheList"
-                or layer_state.get("class_name") == "CacheList"
-            ):
-                sub_states = layer_state.get("state", [])
-                for sub_state in sub_states:
-                    if isinstance(sub_state, (list, tuple)) and len(sub_state) >= 2:
-                        sub_keys = sub_state[0]
-                        if hasattr(sub_keys, "shape") and len(sub_keys.shape) == 4:
-                            seq_len = sub_keys.shape[2]
-                            logger.debug(f"Using CacheList sub-cache seq_len={seq_len}")
-                            return seq_len
 
         return 0
 
@@ -2266,6 +2285,7 @@ class BlockAwarePrefixCache(CacheManager):
                 layer_cache_types=types or None,
                 layer_meta_states=meta.get("layer_meta_states"),
                 hot_cache_write_back=hot_cache_write_back,
+                parent_hash=meta.get("parent_hash"),
             )
             if saved:
                 logger.debug(
@@ -2452,6 +2472,7 @@ class BlockAwarePrefixCache(CacheManager):
                 layer_cache_types=types or None,
                 layer_meta_states=new_meta,
                 hot_cache_write_back=hot_cache_write_back,
+                parent_hash=meta.get("parent_hash"),
             )
             if not saved:
                 return False
@@ -3914,7 +3935,11 @@ class BlockAwarePrefixCache(CacheManager):
                         )
                         return None
                     from ..affine4 import Affine4KVCache, Affine8KVCache
-                    from ..turboquant_kv import _concat_state_token_axis, _state_length
+                    from ..turboquant_kv import (
+                        _join_state_token_axis,
+                        _spare_capacity,
+                        _state_length,
+                    )
 
                     cache_class = (
                         Affine8KVCache if expected_scheme == "affine8" else Affine4KVCache
@@ -3957,8 +3982,12 @@ class BlockAwarePrefixCache(CacheManager):
                             )
                             return None
                         parts.append((ks, vs))
-                    keys = _concat_state_token_axis([ks for ks, _ in parts])
-                    values = _concat_state_token_axis([vs for _, vs in parts])
+                    # Leave room so the first appended token does not regrow.
+                    capacity = _spare_capacity(
+                        sum(_state_length(ks) for ks, _ in parts)
+                    )
+                    keys = _join_state_token_axis([ks for ks, _ in parts], capacity)
+                    values = _join_state_token_axis([vs for _, vs in parts], capacity)
                     cache = cache_class()
                     cache.meta_state = (str(block_table.num_tokens), *affine_meta[1:])
                     cache.rebuild_codecs(keys, values)

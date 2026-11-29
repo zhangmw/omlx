@@ -8,7 +8,8 @@ source weights fit their independent budget at original precision, that
 allocation dominates every lossy alternative: neither sensitivity ranking nor
 an imatrix can improve it. Levels below oQ4 measure layer sensitivity and
 projection input statistics, then use the official mixed-bit allocator and
-weighted affine arithmetic for the e variants.
+weighted affine arithmetic for the e variants, whose re-rounded routed experts
+then get the oQe code refinement (refine_experts).
 """
 
 import json
@@ -22,11 +23,21 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
+from ...oq import (
+    _OQE_REFINE_SAMPLES,
+    _OQE_REFINE_SEQ_LENGTH,
+    _refine_expert_grams,
+)
 from ...oqh import format as oqh_format
-from ...oqh import targets as oqh_targets
 from .convert import iter_source_weights, source_engram_tables, strip_draft_config
 from .oq_inventory import projection_inventory
-from .oqh import plan_widths, planned_bytes, write_experts
+from .oqh import (
+    expert_layer,
+    iter_expert_grams,
+    plan_widths,
+    planned_bytes,
+    write_experts,
+)
 from .sharding import ShardWriter
 from .storage import TensorFile, decode_array
 
@@ -368,6 +379,51 @@ def copy_engram(
     return spec
 
 
+def refine_experts(source, destination, weight_map, quantized, progress=None):
+    """oQe code refinement of an export's affine routed experts, written in place.
+
+    The routed experts are the FP4 source re-rounded to affine codes, so the
+    dequantized source is the target the codes approximate. Each expert's codes
+    are re-picked against its calibration Gram, as the generic oQe refinement
+    does; scales and biases stay, so the export keeps its size and format.
+    """
+    names = {
+        name
+        for name, spec in quantized.items()
+        if name.startswith("language_model.layers.")
+        and ".ffn.experts." in name
+        and spec.get("mode") == "affine"
+    }
+    if not names:
+        return {"status": "skipped", "reason": "no affine routed experts"}
+    grams = iter_expert_grams(
+        source,
+        {expert_layer(name) for name in names},
+        num_samples=_OQE_REFINE_SAMPLES,
+        seq_length=_OQE_REFINE_SEQ_LENGTH,
+    )
+    return _refine_expert_grams(
+        destination,
+        weight_map,
+        quantized,
+        names,
+        (
+            (
+                i,
+                {
+                    f"language_model.layers.{i}.ffn.experts.{part}": getattr(
+                        experts, part
+                    )
+                    for part in ("w1", "w3", "w2")
+                },
+                collector,
+            )
+            for i, experts, collector in grams
+        ),
+        progress,
+    )
+
+
 def quantize(
     source,
     destination,
@@ -401,11 +457,6 @@ def quantize(
     )
 
     _validate_v41_oq_settings(oq_level, dtype, group_size)
-    if hadamard and oq_level >= oqh_targets.DEEPSEEK_V41.max_level:
-        raise ValueError(
-            "V4.1 oQh re-rounds the routed experts below oQ4; oQ4 keeps the "
-            "source FP4 experts"
-        )
     # Engram sits outside the bit budget and calibration reads the source
     # checkpoint, so keeping it at source precision changes no other tensor.
     engram_bits = None if preserve_ngram_table else _offload_table_bits(oq_level)
@@ -658,6 +709,19 @@ def quantize(
             raise ValueError("V4.1 oQh experts exceed their affine budget")
         report["oqh"] = {k: v for k, v in oqh_report.items() if k != "entries"}
     output_map = writer.finish()
+    if enhanced and allocation and not hadamard:
+        report["refine"] = refine_experts(
+            source,
+            destination,
+            output_map,
+            quantized,
+            progress=lambda done, total: _emit_progress(
+                progress_callback,
+                "refine",
+                99,
+                f"V4.1 oQe code refinement, layer {done}/{total}",
+            ),
+        )
     report["shard_count"] = len(set(output_map.values()))
     for spec in exported_tables.values():
         spec["weight_file"] = output_map[spec["weight_key"]]

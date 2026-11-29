@@ -4,6 +4,8 @@
 import asyncio
 import copy
 import json
+import shutil
+import struct
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pydantic
@@ -87,6 +89,95 @@ async def _update_settings(
 
     manager.set_settings.assert_called_once_with("ling", settings)
     return result
+
+
+def _write_lora_adapter(path):
+    """An mlx-format adapter; only its config and safetensors header are read."""
+    path.mkdir()
+    (path / "adapter_config.json").write_text(
+        json.dumps({"lora_parameters": {"rank": 1, "scale": 1.0}})
+    )
+    header = {
+        f"model.layers.0.self_attn.q_proj.lora_{name}": {
+            "dtype": "F32",
+            "shape": shape,
+            "data_offsets": offsets,
+        }
+        for name, shape, offsets in (("a", [2, 1], [0, 8]), ("b", [1, 2], [8, 16]))
+    }
+    raw = json.dumps(header).encode()
+    (path / "adapters.safetensors").write_bytes(
+        struct.pack("<Q", len(raw)) + raw + bytes(16)
+    )
+    return path
+
+
+@pytest.mark.asyncio
+async def test_lora_adapter_is_checked_when_it_changes(tmp_path):
+    pool, entry = _failed_pool()
+    entry.model_path = str(tmp_path)
+    config = {"num_hidden_layers": 1, "hidden_size": 4}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    settings = ModelSettings()
+
+    with pytest.raises(HTTPException) as missing:
+        await _update_settings(
+            pool,
+            settings,
+            admin_routes.ModelSettingsRequest(lora_adapter=str(tmp_path / "none")),
+        )
+    assert missing.value.status_code == 422
+
+    adapter = _write_lora_adapter(tmp_path / "adapter")
+    request = admin_routes.ModelSettingsRequest(lora_adapter=str(adapter))
+    with pytest.raises(HTTPException, match="model width 4") as misfit:
+        await _update_settings(pool, settings, request)
+    assert misfit.value.status_code == 422
+
+    (tmp_path / "config.json").write_text(json.dumps({**config, "hidden_size": 2}))
+    await _update_settings(pool, settings, request)
+    assert settings.lora_adapter == str(adapter)
+    # A new adapter is a new load-time variant.
+    assert entry.load_failed is False
+
+    # Whole-payload saves resend the path; a removed folder must not block them.
+    shutil.rmtree(adapter)
+    request = admin_routes.ModelSettingsRequest(lora_adapter=str(adapter), top_k=20)
+    await _update_settings(pool, settings, request)
+    assert settings.top_k == 20
+
+    with pytest.raises(HTTPException) as conflict:
+        admin_routes._validate_model_settings(
+            entry, {"lora_adapter": str(adapter), "dflash_enabled": True}
+        )
+    assert conflict.value.status_code == 400
+
+    # The picker still lists the saved adapter, with why it cannot load.
+    manager = MagicMock()
+    manager.get_settings.return_value = settings
+    with (
+        patch("omlx.admin.routes._get_engine_pool", return_value=pool),
+        patch("omlx.admin.routes._get_settings_manager", return_value=manager),
+    ):
+        listed = await admin_routes.list_lora_adapters("ling", is_admin=True)
+    assert [(a["path"], a["problem"]) for a in listed["adapters"]] == [
+        (str(adapter), "the adapter folder was not found")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_loopcd_needs_a_looped_checkpoint_and_reloads_it():
+    pool, entry = _failed_pool()
+    settings = ModelSettings()
+    request = admin_routes.ModelSettingsRequest(loopcd_enabled=True)
+    await _update_settings(pool, settings, request)
+    assert settings.loopcd_enabled is False
+    entry.config_model_type = "inkling2_loop"
+    await _update_settings(pool, settings, request)
+    assert settings.loopcd_enabled is True
+    loaded = pool._engine_runtime_signature(entry.model_id, settings)
+    settings.loopcd_skip_thinking = True
+    assert pool._engine_runtime_signature(entry.model_id, settings) != loaded
 
 
 @pytest.mark.asyncio
@@ -328,6 +419,37 @@ async def test_qwen_ane_prefill_change_unloads_a_loaded_engine():
     assert result["auto_unloaded"] is True
     assert result["reload_deferred"] is False
     pool._unload_engine.assert_awaited_once_with("ling")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "before, change, reloads",
+    [
+        (False, {"specprefill_enabled": True}, False),
+        (True, {"specprefill_keep_pct": 0.4, "specprefill_threshold": 1024}, False),
+        (True, {"specprefill_enabled": False}, True),
+    ],
+)
+async def test_specprefill_change_unloads_only_to_release_the_draft(
+    tmp_path, before, change, reloads
+):
+    (tmp_path / "config.json").write_text('{"model_type": "llama"}')
+    pool, entry = _failed_pool()
+    entry.engine = _idle_engine()
+    entry.engine.specprefill_draft_path = str(tmp_path)
+    entry.load_failed = False
+    pool._unload_engine = AsyncMock()
+
+    result = await _update_settings(
+        pool,
+        ModelSettings(
+            specprefill_enabled=before, specprefill_draft_model=str(tmp_path)
+        ),
+        admin_routes.ModelSettingsRequest(**change),
+    )
+
+    assert result["requires_reload"] is reloads
+    assert pool._unload_engine.await_count == int(reloads)
 
 
 @pytest.mark.asyncio

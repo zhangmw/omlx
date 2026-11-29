@@ -57,7 +57,11 @@ from .cache.deepseek_v41_delta import is_delta as is_deepseek_v41_delta
 from .cache.observability import BoundarySnapshotDiagnostics, CacheRateTracker
 from .cache.paged_cache import PagedCacheManager
 from .cache.pooling_delta import compact_pooling_cache_snapshot
-from .cache.prefix_cache import BlockAwarePrefixCache, cachelist_pm_member_plan
+from .cache.prefix_cache import (
+    _RESTORE_POOL_FLUSH_BYTES,
+    BlockAwarePrefixCache,
+    cachelist_pm_member_plan,
+)
 from .decode_activity import get_decode_activity
 from .exceptions import (
     InvalidRequestError,
@@ -65,11 +69,12 @@ from .exceptions import (
     describe_ceiling_binding,
     is_cache_corruption_error,
 )
+from .patches.inkling2 import INKLING2_MODEL_TYPES
+from .patches.inkling2.kernels import (
+    prefill_mask_elements as inkling2_prefill_mask_elements,
+)
 from .patches.mlx_lm_mtp import prompt_priming as _mtp_priming
 from .patches.mlx_lm_mtp.batch_generator import _drafter_for as _block_drafter_for
-from .patches.mlx_lm_mtp.batch_generator import (
-    _spec_command_buffers as _decode_command_buffers,
-)
 from .patches.mlx_lm_mtp.batch_generator import interrupt_batch_timing
 from .patches.vlm_batch_kv_capacity import (
     allow_early_kv_growth,
@@ -124,8 +129,16 @@ from .utils.metal_sync import (
     set_chunk_memory_limit,
     unreleased_graphics_bytes,
 )
-from .utils.proc_memory import get_graphics_footprint, get_phys_footprint
-from .utils.sampling import make_no_repeat_ngram_processor, select_logprobs
+from .utils.proc_memory import (
+    get_graphics_footprint,
+    get_graphics_footprint_compressed,
+    get_phys_footprint,
+)
+from .utils.sampling import (
+    make_no_repeat_ngram_processor,
+    seed_request_stream,
+    select_logprobs,
+)
 from .utils.sampling import make_sampler as omlx_make_sampler
 from .utils.sampling import make_shared_sampler as omlx_make_shared_sampler
 from .utils.tokenizer import create_streaming_detokenizer
@@ -911,10 +924,6 @@ def _omlx_advance_grammar_rows(self) -> None:
 
 _original_generation_batch_step = GenerationBatch._step
 
-# Decode of small-active MoE models is bound by command-buffer commits. Dense
-# decode keeps MLX's caps because larger buffers slow it on M5.
-_DECODE_CAPS_TYPES = frozenset({"qwen3_5_moe", "qwen3_6_moe"})
-
 
 def _patched_generation_batch_step(self):
     # Build per-batch mRoPE deltas from UID mapping before each step.
@@ -937,9 +946,6 @@ def _patched_generation_batch_step(self):
     # is there to guarantee.
     _omlx_advance_grammar_rows(self)
 
-    if getattr(model, "model_type", None) in _DECODE_CAPS_TYPES:
-        with _decode_command_buffers(model):
-            return _original_generation_batch_step(self)
     return _original_generation_batch_step(self)
 
 
@@ -1143,7 +1149,33 @@ def _patched_merge_caches(caches):
                     f"{type(layer_cache)} does not yet support batching with history"
                 )
         return merged
-    return _original_merge_caches(caches)
+    # Merge layer by layer and drop each donor layer once merged; the stock
+    # loop keeps every request's cache alive until the last layer.
+    merged = []
+    # Indexed: zip/enumerate would keep the last donor tuple alive.
+    for i in range(len(caches[0])):
+        if not hasattr(caches[0][i], "merge"):
+            raise ValueError(
+                f"{type(caches[0][i])} does not yet support batching with history"
+            )
+        layer = caches[0][i].merge([c[i] for c in caches])
+        for c in caches:
+            if isinstance(c, list):
+                c[i] = None
+        _eval_cache_layer(layer)
+        merged.append(layer)
+    return merged
+
+
+def _eval_cache_layer(layer: Any) -> None:
+    """Materialize a merged or joined layer and flush the pool of its donors."""
+    try:
+        state = layer.state
+    except (AttributeError, NotImplementedError):
+        state = None
+    if state is not None:
+        mx.eval(state)
+    BlockAwarePrefixCache._flush_restore_pool_if_over(_RESTORE_POOL_FLUSH_BYTES)
 
 
 def _patched_extend_cache(cache_a, cache_b):
@@ -1154,17 +1186,17 @@ def _patched_extend_cache(cache_a, cache_b):
     # Materialize one layer before joining the next; otherwise all old,
     # padded and joined banks coexist in the lazy graph. The donor is consumed.
     extended = []
-    for i, (ca, cb) in enumerate(zip(cache_a, cache_b)):
+    # Indexed: zip/enumerate would keep the last donor tuple alive.
+    for i in range(min(len(cache_a), len(cache_b))):
+        ca, cb = cache_a[i], cache_b[i]
         layer = _extend_cache_layer(ca, cb)
         if isinstance(cache_b, list):
             cache_b[i] = None
+        # A singleton converted to a new batch layer is a donor too.
+        if isinstance(cache_a, list) and layer is not ca:
+            cache_a[i] = None
         del ca, cb
-        try:
-            state = layer.state
-        except (AttributeError, NotImplementedError):
-            state = None
-        if state is not None:
-            mx.eval(state)
+        _eval_cache_layer(layer)
         extended.append(layer)
     return extended
 
@@ -1472,6 +1504,20 @@ def _request_count(request: Any, name: str) -> int:
 def _requeue_row_state(request: Any) -> tuple | None:
     state = getattr(request, "requeue_row_state", None)
     return state if isinstance(state, tuple) else None
+
+
+def _start_request_stream(request: Request, requests: dict[str, Request]) -> None:
+    if _request_count(request, "requeued_output_tokens"):
+        return
+    seed = request.sampling_params.seed
+    if seed is None and any(
+        row.sampling_params.seed is not None
+        and row.generation_started_at is not None
+        and not row.is_finished()
+        for row in requests.values()
+    ):
+        return
+    seed_request_stream(seed)
 
 
 def _insert_max_tokens(request: Any) -> int:
@@ -1827,6 +1873,21 @@ _CONTENDED_CHUNK_GRID = 64
 _DECODE_ACTIVITY_TTL_S = 2.5
 # Most requests whose resumable prefill chunks share one forward.
 _PACKED_PREFILL_MAX_ROWS = 4
+_POOL_RELEASE_WAIT_S = 2.0
+_POOL_RELEASE_POLL_S = 0.01
+_POOL_RELEASE_SLACK_BYTES = 256 * 1024**2
+
+
+def _graphics_residual() -> int | None:
+    graphics = get_graphics_footprint()
+    if graphics <= 0:
+        return None
+    return (
+        graphics
+        + get_graphics_footprint_compressed()
+        - mx.get_active_memory()
+        - mx.get_cache_memory()
+    )
 
 
 def _decode_share_for_floor(row_decode_tps: float | None) -> float:
@@ -1901,6 +1962,9 @@ def _expected_chunk_len(step_size: int, remaining: int, kv_total: int, boundary_
         if delta > 0:
             next_n = min(next_n, delta)
     return max(1, next_n)
+
+
+_HY_V4_PREFILL_FLOOR = 4096
 
 
 def _glm5_next_prefill_floor() -> int:
@@ -2514,6 +2578,7 @@ class Scheduler:
         )
         # (pool bytes, tokens) left by the last prefill chunk until a clear.
         self._prefill_chunk_pool: tuple[int, int] | None = None
+        self._pool_release: tuple[float, int] | None = None
         # One-shot probe of the GDN/Mamba fixed recurrent-state footprint,
         # armed by _set_model_info_for_monitor when ArraysCache layers exist
         # and taken after the first prefill chunk's eval.
@@ -2523,6 +2588,7 @@ class Scheduler:
         self._specprefill_draft_model: Any | None = None
         self._specprefill_default_keep_pct: float | None = None
         self._specprefill_default_threshold: int | None = None
+        self._specprefill_default_enabled = False
         self._draft_paged_ssd_cache_manager: Any | None = None
         self._draft_prefix_cache: Any | None = None
         # Track active specprefill request for RoPE cleanup
@@ -2547,7 +2613,9 @@ class Scheduler:
         model_name_lower = (self.config.model_name or "").lower()
         self._decode_eval_kv_cache_interval: int = (
             256
-            if "minimax" in model_name_lower or self._model_has_arrays_cache()
+            if "minimax" in model_name_lower
+            or self._model_has_arrays_cache()
+            or self._detect_pooling_cache()
             else 0
         )
         self._tokens_since_kv_cache_eval: int = 0
@@ -3020,10 +3088,14 @@ class Scheduler:
     def _prepare_system_prefix_store(
         self, request: "Request", full_cache: list[Any]
     ) -> tuple[list[int], list[Any], Any, Any] | None:
-        """Build the shared system-prefix tail payload on the inference thread."""
-        system_end = getattr(request, "system_prefix_end", 0) or 0
+        """Build the shared-tail payload (system prefix or branch point)."""
         snapshots = self._boundary_cache_snapshots.get(request.request_id) or {}
-        if system_end <= 0 or system_end not in snapshots:
+        ends = (
+            getattr(request, "system_prefix_end", 0) or 0,
+            getattr(request, "junction_end", 0) or 0,
+        )
+        system_end = next((end for end in ends if end > 0 and end in snapshots), 0)
+        if system_end <= 0:
             return None
         try:
             override = self._get_boundary_store_override(
@@ -3033,7 +3105,7 @@ class Scheduler:
             )
         except Exception as e:
             logger.debug(
-                "System prefix snapshot unavailable for %s: %s", request.request_id, e
+                "Shared tail snapshot unavailable for %s: %s", request.request_id, e
             )
             return None
         if override is None:
@@ -3057,7 +3129,7 @@ class Scheduler:
         extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None,
         hot_cache_write_back: bool,
     ) -> None:
-        """Store the shared system-prefix tail beside the request's own chain."""
+        """Store the shared tail (system prefix or branch point) by the request."""
         tokens, cache, model_cache_config, provider = system_store
         store_id = f"{request_id}#system"
         block_size = self.config.paged_cache_block_size
@@ -3090,7 +3162,7 @@ class Scheduler:
                 _store_shared_tail=True,
             )
         except Exception as e:
-            logger.debug("System prefix store failed for %s: %s", request_id, e)
+            logger.debug("Shared tail store failed for %s: %s", request_id, e)
         finally:
             table = (
                 self.paged_cache_manager.detach_block_table(store_id)
@@ -3364,6 +3436,9 @@ class Scheduler:
             floor = int(getattr(self, "_qwen35_prefill_floor", 0) or 0)
             if floor > hi and floor % window_size == 0:
                 lo = hi = floor
+        elif getattr(self.model, "model_type", None) == "hy_v4_flash":
+            # Top-16-of-512 routing leaves ~16 rows per expert at 512 tokens.
+            lo = hi = self._POOLING_ROTATING_BLOCK_SIZE
 
         if window_size >= hi or window_size >= lo:
             target_block_size = window_size
@@ -3409,6 +3484,16 @@ class Scheduler:
                     return 0
             if model_type.startswith("glm5_next"):
                 return _glm5_next_prefill_floor()
+            if model_type.startswith("hy_v4"):
+                from .settings import get_system_memory
+
+                # Top-16-of-512 (Hy4-flash) and top-8-of-256 (Hy4) routing
+                # leave ~64 rows per expert at a 2048-token chunk. Attention per
+                # query does not grow with the chunk: sparse layers read 2048
+                # slots and sliding ones 512.
+                if get_system_memory() >= 64 * 1024**3:
+                    return _HY_V4_PREFILL_FLOOR
+                return 0
             if model_type == "deepseek_v41":
                 # Top-6-of-384 routing leaves ~32 rows per expert at 2048 tokens;
                 # 8192 fills the gather_qmm tiles better.
@@ -4071,6 +4156,9 @@ class Scheduler:
         from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
 
         if self._model_uses_mla():
+            return False
+        if getattr(getattr(self, "model", None), "dense_kv_attention", False) is True:
+            # The model's own attention kernels read dense keys and values.
             return False
         if (
             getattr(self, "_turboquant_kv_scheme", "turboquant")
@@ -5308,7 +5396,7 @@ class Scheduler:
             return n_tokens
 
         # Predicted to breach — reclaim transients and re-measure once.
-        current = self._reclaim_prefill_headroom()
+        current = Scheduler._reclaim_settled_headroom(self)
         if self._prefill_speed_priority:
             # Allow smaller chunks when the full chunk exceeds the safety cap.
             min_chunk = max(1, self._prefill_min_chunk_tokens, minimum_tokens)
@@ -6180,11 +6268,42 @@ class Scheduler:
         )
         # The pool size is exact at clear time. The kernel footprint lags the
         # release, so a footprint delta read here can miss the whole pool.
-        pooled = int(mx.get_cache_memory()) if track else 0
+        pooled = int(mx.get_cache_memory())
+        residual = _graphics_residual() if pooled > 0 else None
         _sync_and_clear_cache(self._stream)
+        if residual is not None:
+            Scheduler._note_pool_release(self, residual)
         self._prefill_chunk_pool = None
         if track:
             tracker.record_flat_reclaim(max(0, pooled))
+
+    # Matches ProcessMemoryEnforcer._POOL_RECLAIM_FLOOR.
+    _PRE_STORE_POOL_CLEAR_FLOOR_BYTES = 2 * 1024**3
+
+    def _clear_pool_before_store(self) -> None:
+        """Clear a large pool under pressure before a cache store starts.
+
+        The store worker holds _mx_buffer_access_lock for the whole store, so
+        any pool clear requested during the store waits until it ends.
+        """
+        if not self._prefill_memory_guard or self._memory_limit_bytes <= 0:
+            return
+        pooled = int(mx.get_cache_memory())
+        if pooled <= self._PRE_STORE_POOL_CLEAR_FLOOR_BYTES:
+            return
+        if self._current_usage_bytes() < self._memory_limit_bytes:
+            return
+        # Do not wait behind a store that already holds the lock.
+        if not _mx_buffer_access_lock.acquire(blocking=False):
+            return
+        try:
+            Scheduler._clear_cache(self)
+        finally:
+            _mx_buffer_access_lock.release()
+        logger.info(
+            "Cleared %.2fGB of pooled Metal buffers before cache store",
+            pooled / 1024**3,
+        )
 
     # A chunk always gets this much room above live MLX memory, so a tight
     # headroom makes MLX run the chunk slower instead of one op at a time.
@@ -6274,7 +6393,7 @@ class Scheduler:
         repay reallocation charges. Partial speed-priority chunks do not
         replace representative overhead or full-step measurements.
         """
-        delta = post_bytes - pre_bytes
+        delta = post_bytes - pre_bytes - unowned_pool_bytes
         monitor = getattr(self, "memory_monitor", None)
         if (
             MemoryMonitor is not None
@@ -6318,8 +6437,6 @@ class Scheduler:
                 / 1024**2,
             )
             return
-        # Pool this chunk did not fill is fixed, not per-token work.
-        delta -= unowned_pool_bytes
         # The reclaim ledger sees every measurement, including samples the
         # EWMA gates below skip: a release on a sub-floor tail must still be
         # priced, and any positive growth confirms the pool reallocation and
@@ -6465,11 +6582,11 @@ class Scheduler:
             rid != request_id for rid in self.running
         ):
             return 0
+        self._moe_offload_slots_released = True
         released = self.moe_offload_release(
             need_bytes, lambda: Scheduler._clear_cache(self)
         )
         if released:
-            self._moe_offload_slots_released = True
             self._reclaim_prefill_headroom()
         return released
 
@@ -6494,6 +6611,35 @@ class Scheduler:
         """
         Scheduler._clear_cache(self)
         return self._current_usage_bytes()
+
+    def _reclaim_settled_headroom(self) -> int:
+        current = self._reclaim_prefill_headroom()
+        if Scheduler._await_pool_release(self):
+            current = self._current_usage_bytes()
+        return current
+
+    def _note_pool_release(self, residual: int) -> None:
+        if Scheduler._pool_release_pending(self, residual):
+            return
+        self._pool_release = (time.monotonic(), residual)
+
+    def _pool_release_pending(self, residual: int) -> bool:
+        if self._pool_release is None:
+            return False
+        cleared_at, settled = self._pool_release
+        return (
+            time.monotonic() - cleared_at < _POOL_RELEASE_WAIT_S
+            and residual > settled + _POOL_RELEASE_SLACK_BYTES
+        )
+
+    def _await_pool_release(self) -> bool:
+        waited = False
+        residual = _graphics_residual()
+        while residual is not None and Scheduler._pool_release_pending(self, residual):
+            waited = True
+            time.sleep(_POOL_RELEASE_POLL_S)
+            residual = _graphics_residual()
+        return waited
 
     def _check_post_prefill_memory(
         self,
@@ -7673,11 +7819,7 @@ class Scheduler:
 
         Precondition: state.sampler, state.sm, state.per_row_lps are set.
         """
-        # A requeued row keeps the random stream it was already sampling from.
-        if request.sampling_params.seed is not None and not _request_count(
-            request, "requeued_output_tokens"
-        ):
-            mx.random.seed(request.sampling_params.seed)
+        _start_request_stream(request, self.requests)
 
         # #2219: both chunked-completion paths (inline first chunk and
         # _advance_chunked_prefills) funnel through here, but external VLM MTP
@@ -8517,6 +8659,43 @@ class Scheduler:
         if 0 < n < limit and n % block_size:
             request.system_prefix_end = n
 
+    # Fewest re-prefill tokens a branch point must save to get a shared tail:
+    # below it the re-prefill costs less than the snapshot and its two SSD files.
+    _JUNCTION_MIN_TOKENS = 512
+
+    def _resolve_junction_end(self, request: "Request") -> None:
+        """Plan a shared tail where this prompt leaves a recently stored sequence.
+
+        Hybrid models resume only at a block boundary or a stored tail, so later
+        prompts that branch at the same place resume at this one.
+        """
+        block_size = self.config.paged_cache_block_size
+        lookup = getattr(self, "_last_prefix_cache_lookup", None)
+        if (
+            block_size <= 0
+            or not lookup
+            or lookup.get("request_id") != request.request_id
+            or not self._detect_boundary_snapshot_need()
+        ):
+            return
+        branch = lookup.get("common_prefix_tokens", 0)
+        prompt_len = len(request.prompt_token_ids or [])
+        limit = getattr(request, "generation_prompt_start", 0) or prompt_len - 1
+        if (
+            branch - (request.cached_tokens or 0) < self._JUNCTION_MIN_TOKENS
+            or branch % block_size == 0
+            or branch >= limit
+        ):
+            return
+        request.junction_end = branch
+        logger.info(
+            "prefix cache: request %s leaves a stored prompt at token %d "
+            "(reused %d); its prefill stops there to keep a shared tail",
+            request.request_id,
+            branch,
+            request.cached_tokens or 0,
+        )
+
     def _minimum_prefill_prefix(self, request: "Request") -> int:
         prompt_token_ids = getattr(request, "prompt_token_ids", None)
         prefix_hook = getattr(self.model, "minimum_prefill_prefix", None)
@@ -8558,14 +8737,19 @@ class Scheduler:
         n_tokens: int,
         boundary_enabled: bool,
     ) -> int | None:
-        """Return the shared system-prefix stop when this prefill crosses it."""
-        system_end = getattr(request, "system_prefix_end", 0) or 0
+        """Return the shared-tail stop this prefill crosses; the system prefix wins."""
+        if not boundary_enabled:
+            return None
         prefill_end = base_size + n_tokens - 1
-        if not boundary_enabled or not base_size < system_end < prefill_end:
-            return None
-        if system_end < self._minimum_prefill_prefix(request):
-            return None
-        return system_end
+        for end in (
+            getattr(request, "system_prefix_end", 0) or 0,
+            getattr(request, "junction_end", 0) or 0,
+        ):
+            if base_size < end < prefill_end and end >= self._minimum_prefill_prefix(
+                request
+            ):
+                return end
+        return None
 
     def _emit_prefill_tail_snapshot(
         self,
@@ -9331,7 +9515,9 @@ class Scheduler:
             if not isinstance(layer, dict):
                 continue
             class_name = str(layer.get("class_name") or "")
-            if class_name in _KNOWN_SLICEABLE_CACHE_TYPES:
+            if class_name in _KNOWN_SLICEABLE_CACHE_TYPES or (
+                Scheduler._is_kv_cachelist(layer)
+            ):
                 # Completion supplies a full cache. KV comes from paged
                 # blocks; serializing it here duplicates the entire prefix.
                 layer["state"] = ()
@@ -9728,9 +9914,9 @@ class Scheduler:
         """
         Return boundary-aligned cache payload when final request ends on partial block.
 
-        The shared system-prefix tail is a terminal only with ``system_tail``;
-        it carries no intermediate snapshots because its store reuses the
-        cached full blocks.
+        A shared tail (system prefix or branch point) is a terminal only with
+        ``system_tail``; it carries no intermediate snapshots because its store
+        reuses the cached full blocks.
 
         Returns:
             Tuple of (truncated_tokens, extracted_cache, model_cache_config,
@@ -9779,13 +9965,16 @@ class Scheduler:
         valid_counts = sorted(
             tc for tc in snapshots if 0 < tc <= limit and tc % block_size == 0
         )
-        system_end = getattr(request, "system_prefix_end", 0) or 0
+        shared_ends = {
+            getattr(request, "system_prefix_end", 0) or 0,
+            getattr(request, "junction_end", 0) or 0,
+        }
         tail_counts = [
             tc
             for tc in snapshots
             if 0 < tc <= limit
             and tc % block_size != 0
-            and (tc == system_end) == system_tail
+            and (tc in shared_ends) == system_tail
         ]
         if not valid_counts and not tail_counts:
             miss("no_aligned_snapshots", len(snapshots))
@@ -10024,9 +10213,23 @@ class Scheduler:
         return str(layer_state.get("cache_type") or "")
 
     @staticmethod
+    def _is_kv_cachelist(layer_state: dict[str, Any]) -> bool:
+        if layer_state.get("class_name") != "CacheList":
+            return False
+        meta = layer_state.get("meta_state")
+        names = meta[0] if isinstance(meta, (list, tuple)) and meta else None
+        return (
+            isinstance(names, (list, tuple))
+            and bool(names)
+            and all(name in ("KVCache", "BatchKVCache") for name in names)
+        )
+
+    @staticmethod
     def _is_sliceable_extracted_layer(layer_state: dict[str, Any]) -> bool:
         type_name = Scheduler._extracted_layer_type_name(layer_state)
         if type_name in _KNOWN_SLICEABLE_CACHE_TYPES:
+            return True
+        if Scheduler._is_kv_cachelist(layer_state):
             return True
 
         if HAS_CACHE_TYPE_HANDLERS and CacheTypeRegistry is not None and type_name:
@@ -11233,6 +11436,12 @@ class Scheduler:
                         block_table,
                         promote_to_hot_cache=not bypass_hot_cache,
                     )
+                    if reconstructed is None and self._gdn_split_active():
+                        retry = self._restore_shared_system_prefix(
+                            request, original_tokens, bypass_hot_cache
+                        )
+                        if retry is not None:
+                            block_table, reconstructed = retry
                 reconstruct_ms = (time.perf_counter() - reconstruct_started) * 1000.0
                 if block_table.num_tokens < minimum_prefix:
                     reconstructed = None
@@ -11385,6 +11594,7 @@ class Scheduler:
         # sequences: one INFO line for large re-prefills (#2333/#2349
         # triage), decoded token context at DEBUG (issue #1003).
         self._log_prefix_divergence(request)
+        self._resolve_junction_end(request)
 
         # SpecPrefill: score remaining tokens with draft model if applicable.
         # Must run AFTER prefix cache check (scoring applies only to uncached suffix).
@@ -11395,6 +11605,41 @@ class Scheduler:
                 0, request.cached_tokens - request.requeue_reported_cached_tokens
             )
         self._prefix_cache_prepared.add(request.request_id)
+
+    def _restore_shared_system_prefix(
+        self,
+        request: Request,
+        matched_tokens: int,
+        bypass_hot_cache: bool,
+    ) -> tuple[Any, list[Any]] | None:
+        system_end = request.system_prefix_end
+        if not 0 < system_end < matched_tokens:
+            return None
+        self.paged_cache_manager.delete_block_table(request.request_id)
+        block_table, _ = self.block_aware_cache.fetch_cache(
+            request.request_id,
+            request.prompt_token_ids[:system_end],
+            extra_keys=request.vlm_extra_keys_for_cache,
+            extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
+            extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
+            record_stats=False,
+        )
+        if block_table is None:
+            return None
+        reconstructed = self.block_aware_cache.reconstruct_cache(
+            block_table,
+            promote_to_hot_cache=not bypass_hot_cache,
+        )
+        if reconstructed is None:
+            return None
+        logger.info(
+            "Split GDN restore for %s: no recurrent checkpoint on the %d-token "
+            "match; restored the shared system prefix (%d tokens) instead",
+            request.request_id,
+            matched_tokens,
+            block_table.num_tokens,
+        )
+        return block_table, reconstructed
 
     def _record_prefix_cache_result(self, request: Request) -> None:
         """Finalize ordinary prefix metrics after scheduling's fallback guards."""
@@ -11488,6 +11733,7 @@ class Scheduler:
         draft_model_name: str | None = None,
         keep_pct: float | None = None,
         threshold: int | None = None,
+        default_enabled: bool = True,
     ) -> None:
         """Set the draft model for SpecPrefill scoring.
 
@@ -11501,6 +11747,7 @@ class Scheduler:
         self._specprefill_draft_model = draft_model
         self._specprefill_default_keep_pct = keep_pct
         self._specprefill_default_threshold = threshold
+        self._specprefill_default_enabled = default_enabled
         self._draft_prefix_cache = None
         if not draft_model_name:
             logger.info(
@@ -14119,13 +14366,7 @@ class Scheduler:
             # Build per-request state machine for stop tokens
             sm = self._stop_sequences_for_insert(request)
 
-            # Set random seed for reproducible generation (best-effort).
-            # This affects global MLX random state, so concurrent requests
-            # may interfere. Matches OpenAI's best-effort seed semantics.
-            if request.sampling_params.seed is not None and not _request_count(
-                request, "requeued_output_tokens"
-            ):
-                mx.random.seed(request.sampling_params.seed)
+            _start_request_stream(request, self.requests)
 
             # TurboQuant KV is quantized at the end of _do_external_prefill
             # (fp16 prefill → quantize once); _merge_caches() turns the per
@@ -14475,6 +14716,13 @@ class Scheduler:
                         output.tool_calls = final_result.tool_calls
                     if final_result.finish_reason:
                         output.finish_reason = final_result.finish_reason
+                    elif (
+                        final_result.tool_call_failed
+                        and is_stop
+                        and stop_prefix_chars is None
+                        and request.tools
+                    ):
+                        output.finish_reason = "tool_calls"
                     output.output_text = request.output_text
                 else:
                     # Standard finalization without a protocol parser
@@ -14894,6 +15142,7 @@ class Scheduler:
                                     request_id,
                                 )
 
+                            self._clear_pool_before_store()
                             if self._store_cache_executor is not None:
                                 # Hand host memcpy and disk write to the
                                 # background executor after the owner thread
@@ -16796,23 +17045,16 @@ class Scheduler:
                 self._fixed_state_measure_armed = arrays_cache_layers > 0
 
                 # Inkling builds its banded relative-position bias as a full
-                # [H, LQ, S] tensor before SDPA; register the transient so
-                # prefill admission prices it (cleared for other models —
-                # the registry is process-wide across model swaps).
-                try:
-                    from .memory_monitor import register_attention_bias_transient
-
-                    model_type = str(getattr(self.model, "model_type", "") or "")
-                    register_attention_bias_transient(
-                        base_dtype_size
-                        if model_type in ("inkling", "inkling_mm_model")
-                        else None
-                    )
-                except Exception:
-                    logger.debug(
-                        "attention-bias transient registration failed",
-                        exc_info=True,
-                    )
+                # [H, LQ, S] tensor before SDPA, Inkling 2 in bounded blocks.
+                model_type = str(getattr(self.model, "model_type", "") or "")
+                mask_elements = None
+                if model_type in INKLING2_MODEL_TYPES:
+                    mask_elements = inkling2_prefill_mask_elements()
+                full_bias = model_type in ("inkling", "inkling_mm_model")
+                self.memory_monitor.set_attention_bias_transient(
+                    base_dtype_size if full_bias or mask_elements else None,
+                    mask_elements,
+                )
                 logger.debug(
                     f"Model info for memory estimation: "
                     f"layers={num_layers} ({num_kv_cache_layers} KVCache, "
