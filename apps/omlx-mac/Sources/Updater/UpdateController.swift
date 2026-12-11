@@ -108,6 +108,9 @@ final class UpdateController {
             checkForUpdates()
         }
     }
+    var effectiveChannel: UpdateChannel {
+        ReleasesChecker.effectiveChannel(channel, currentVersion: currentVersion)
+    }
     var autoCheck: Bool {
         didSet {
             if Self.updatesDisabled && autoCheck { autoCheck = false; return }
@@ -337,7 +340,7 @@ final class UpdateController {
         do {
             let result = try await ReleasesChecker.check(
                 currentVersion: currentVersion,
-                channel: channel
+                channel: effectiveChannel
             )
             try Task.checkCancellation()
             // A download confirmed while the check ran owns the state.
