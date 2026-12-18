@@ -565,7 +565,7 @@ class MLXEmbeddingModel:
         self._media_processor = _ChatTemplateEmbeddingInputs(
             processor, context_length, self.audio_max_seconds
         )
-        self._video_processor = processor.video_processor
+        self._video_processor = getattr(processor, "video_processor", None)
         self._supports_audio = getattr(model, "audio_tower", None) is not None
         self._hidden_size = model.config.text_config.embedding_dim
         self._using_native = False

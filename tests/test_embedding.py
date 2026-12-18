@@ -2681,6 +2681,24 @@ class TestMlxVlmEmbeddingGemma2:
             model.embed([{"audio": AUDIO_DATA_URI}])
         processor.apply_chat_template.assert_not_called()
 
+    def test_loads_without_video_processor_after_vlm_patch(self, model_dir):
+        tokenizer = self.MockTokenizer()
+
+        class _NoVideoProcessor:
+            def __init__(self, tok):
+                self.tokenizer = tok
+
+        processor = _NoVideoProcessor(tokenizer)
+        model = MLXEmbeddingModel(str(model_dir))
+        with patch("omlx.models.embedding.load_processor", return_value=processor):
+            model.load()
+
+        assert model._video_processor is None
+        output = model.embed(["hello"])
+        assert len(output.embeddings) == 1
+        with pytest.raises(ValueError, match="does not support video inputs"):
+            model.embed([{"video": VIDEO_DATA_URI}])
+
     def test_engine_passes_audio_setting_to_model(self, model_dir):
         from omlx.engine.embedding import EmbeddingEngine
 
