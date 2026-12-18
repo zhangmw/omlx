@@ -73,6 +73,7 @@ from ..patches.inkling2 import INKLING2_MODEL_TYPES
 from ..patches.inkling2 import vlm as inkling2_vlm
 from ..patches.inkling2.loopcd import apply_loopcd
 from ..patches.inkling2.processing import Inkling2LiteralImageTokenGuard
+from ..patches.mistral_large5 import loading as mistral_large5_loading
 from ..patches.mlx_lm_mtp import drafter_target
 from ..patches.mlx_vlm_minimax_m3_compat import a8 as minimax_a8
 from ..patches.mlx_vlm_pixtral_torch_free import apply_pixtral_torch_free_patch
@@ -201,7 +202,12 @@ MINIMAX_M3_VL_MODEL_TYPE = "minimax_m3_vl"
 MINIMAX_M3_MODEL_TYPES = {"minimax_m3", MINIMAX_M3_VL_MODEL_TYPE}
 # mlx-vlm's Gemma4Processor.apply_chat_template renders the messages again. It
 # moves audio markers to the last user turn and prints list system content.
-TOKENIZER_CHAT_TEMPLATE_MODEL_TYPES = {"gemma4", "gemma4_unified", "diffusion_gemma"}
+TOKENIZER_CHAT_TEMPLATE_MODEL_TYPES = {
+    "gemma4",
+    "gemma4_unified",
+    "diffusion_gemma",
+    "mistral_large5",
+}
 
 DIFFUSION_PREFILL_STEP_SIZE = 2048
 
@@ -268,6 +274,12 @@ def _read_config_model_type(model_path: str | Path) -> str | None:
 class _VLMPreparedPrompt(NamedTuple):
     prompt: str
     token_ids: list[int]
+
+
+class _VLMMediaPrompt(NamedTuple):
+    prompt: str
+    token_ids: list[int]
+    image_tokens: int
 
 
 def _is_missing_chat_template_error(exc: ValueError) -> bool:
@@ -2281,6 +2293,17 @@ class VLMBatchedEngine(BaseEngine):
                         ),
                         trust_remote_code=self._trust_remote_code,
                     )
+                if model_type == "mistral_large5":
+                    return mistral_large5_loading.load(
+                        self._model_name,
+                        lazy=getattr(
+                            self._model_settings, "moe_expert_offload_enabled", False
+                        ),
+                        load_vision=not bool(
+                            getattr(self._model_settings, "skip_vision_encoder", False)
+                        ),
+                        trust_remote_code=self._trust_remote_code,
+                    )
                 if model_type in INKLING2_MODEL_TYPES:
                     loaded = inkling2_vlm.load(
                         self._model_name,
@@ -2816,12 +2839,22 @@ class VLMBatchedEngine(BaseEngine):
                 scheduler._turboquant_skip_last = getattr(
                     self._model_settings, "turboquant_skip_last", True
                 )
+                inferred = scheduler._infer_live_layer_cache_types()
+                if inferred is not None and inferred[1] is None:
+                    logger.warning(
+                        "KV cache compression (%s, %s bits) is not supported "
+                        "for this VLM's cache layout; using the native cache layout",
+                        scheduler._turboquant_kv_scheme,
+                        tq_bits,
+                    )
+                    scheduler._turboquant_kv_bits = None
+                else:
+                    logger.info(
+                        "KV cache compression enabled for VLM: %s, %s bits",
+                        scheduler._turboquant_kv_scheme,
+                        tq_bits,
+                    )
                 scheduler._set_model_info_for_monitor()
-                logger.info(
-                    "KV cache compression enabled for VLM: %s, %s bits",
-                    scheduler._turboquant_kv_scheme,
-                    tq_bits,
-                )
 
         # head_dim=256 long-context prefill -> O(L) tiled SDPA kernel. See
         # batched.py for rationale. Passthrough-safe; strictly gated route.
@@ -3151,6 +3184,7 @@ class VLMBatchedEngine(BaseEngine):
                     if a8_prefill_on(settings)
                     else None
                 ),
+                getattr(self._vlm_model, "_omlx_fp16_recast", False),
             )
 
     @property
@@ -3637,7 +3671,7 @@ class VLMBatchedEngine(BaseEngine):
                 )
             ):
                 formatted_messages.append(msg)
-            elif model_type == "glm5_next" and (
+            elif model_type in {"glm5_next", "mistral_large5"} and (
                 msg_num_images > 0 or msg_num_audios > 0
             ):
                 # mlx-vlm does not register GLM-5 in MODEL_CONFIG. Preserve
@@ -3743,6 +3777,8 @@ class VLMBatchedEngine(BaseEngine):
                 formatted_messages.append(
                     {"role": role, "content": "".join(mimo_content)}
                 )
+            elif model_type == "mistral_large5":
+                formatted_messages.append(msg)
             elif msg_num_videos > 0:
                 # Qwen3-VL chat templates render {"type": "video"} as the
                 # vision_start/video_pad/vision_end block the processor expands
@@ -4514,13 +4550,13 @@ class VLMBatchedEngine(BaseEngine):
                 field="messages",
             )
         if (
-            is_qwen4_exp_model_type(model_type)
+            (is_qwen4_exp_model_type(model_type) or model_type == "mistral_large5")
             and (num_images or num_videos)
             and "vision_tower" not in self._vlm_model
         ):
             raise InvalidRequestError(
-                "This checkpoint is a text-only conversion and does not support "
-                "image or video input.",
+                "This model is loaded without a vision encoder and does not "
+                "support image or video input.",
                 field="messages",
             )
 
@@ -4580,7 +4616,11 @@ class VLMBatchedEngine(BaseEngine):
             if fast is not None:
                 fast_cached_features = fast.pop("cached_image_features", None)
                 inputs = fast
-        if inputs is None and isinstance(prompt, TokenizedPrompt):
+        if (
+            inputs is None
+            and isinstance(prompt, TokenizedPrompt)
+            and not ((num_images or num_audios) and model_type == "deepseek_v41")
+        ):
             inputs = {"input_ids": mx.array([prompt.token_ids])}
             if num_images or num_videos:
                 config = self._vlm_model.config
@@ -6513,10 +6553,10 @@ class VLMBatchedEngine(BaseEngine):
         For VLM messages with images, this counts only the text tokens.
         Image tokens are added during vision encoding and vary by model.
         """
-        _, token_ids = self.prepare_chat_prompt(
+        prepared = self.prepare_chat_prompt(
             messages, tools, chat_template_kwargs, is_partial
         )
-        return len(token_ids)
+        return len(prepared.token_ids)
 
     def prepare_chat_prompt(
         self,
@@ -6524,14 +6564,14 @@ class VLMBatchedEngine(BaseEngine):
         tools: list[dict] | None = None,
         chat_template_kwargs: dict[str, Any] | None = None,
         is_partial: bool | None = None,
-    ) -> tuple[str, list[int]]:
+    ) -> _VLMPreparedPrompt | _VLMMediaPrompt:
         """Render and tokenize the prompt for reuse within one request.
 
         A text-only request is rendered and encoded the way
         ``_prepare_vision_inputs`` does, and ``_process_chat_messages`` hands
         the ids to generation. A request with media gets the text-only
-        approximation, which only serves the context check, the preflight and
-        thinking detection.
+        approximation for the preflight and thinking detection, plus the image
+        tokens the context check adds when the processor fixes their count.
         """
         # Extract text-only version for token counting through the same media
         # split as the real request, so video parts are not rejected here
@@ -6567,18 +6607,24 @@ class VLMBatchedEngine(BaseEngine):
                 chat_template_kwargs=chat_template_kwargs,
                 is_partial=is_partial,
             )
-        token_ids = encode_prompt(
-            self._tokenizer,
-            getattr(self, "_prefix_tokens", None),
-            prompt,
-            add_special_tokens=not for_generation,
-        )
+        if isinstance(prompt, TokenizedPrompt):
+            token_ids = list(prompt.token_ids)
+        else:
+            token_ids = encode_prompt(
+                self._tokenizer,
+                getattr(self, "_prefix_tokens", None),
+                prompt,
+                add_special_tokens=not for_generation,
+            )
         if guard is not None:
             token_ids = guard.restore_ids(token_ids)
             prompt = guard.restore_prompt(prompt)
         if for_generation:
             return _VLMPreparedPrompt(prompt, token_ids)
-        return prompt, token_ids
+        image_tokens = _count_image_tokens_real(
+            messages, self._processor, images=images, upper_bound=0
+        )
+        return _VLMMediaPrompt(prompt, token_ids, image_tokens)
 
     async def tokenize_chat(
         self,
