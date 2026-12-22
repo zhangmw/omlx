@@ -776,9 +776,7 @@ class TestResponsesEndpoint:
                 "Need to inspect first.Then continue."
             )
             assert "<tool_call>" not in reasoning_items[0]["summary"][0]["text"]
-            assert len(message_items) == 1
-            assert message_items[0]["content"][0]["text"] == ""
-            assert "<tool_call>" not in message_items[0]["content"][0]["text"]
+            assert message_items == []
             assert len(function_items) == 1
             assert function_items[0]["name"] == "exec_command"
             assert function_items[0]["arguments"] == '{"cmd": "ls"}'
@@ -2184,10 +2182,8 @@ class TestSystemOneEndpoint:
     def test_systemone_records_reused_prefix_tokens(
         self, client, mock_decision_engine, monkeypatch
     ):
-        import omlx.server as server
-
         metrics = SimpleNamespace(record_request_complete=MagicMock())
-        monkeypatch.setattr(server, "get_server_metrics", lambda: metrics)
+        monkeypatch.setattr("omlx.server.get_server_metrics", lambda: metrics)
         mock_decision_engine.systemone = AsyncMock(
             return_value={
                 "answers": {"urgent": {"type": "noul", "noul": 0.5}},
